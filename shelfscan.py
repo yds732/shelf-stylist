@@ -39,7 +39,8 @@ from sklearn.cluster import KMeans
 DEFAULT_CLASSES = [
     "book", "stack of books", "potted plant", "vase", "candle", "picture frame",
     "figurine", "decorative box", "mug", "bowl", "lamp", "clock", "bookend",
-    "basket", "sculpture", "jar", "trinket",
+    "basket", "sculpture", "jar", "trinket", "row of books", "decorative plate", "framed art",
+    "cake stand", "camera",
 ]
 # Collapse detector vocabulary into tidy categories for the styling stage.
 CATEGORY_MAP = {
@@ -48,6 +49,8 @@ CATEGORY_MAP = {
     "figurine": "ornament", "sculpture": "ornament", "trinket": "ornament",
     "decorative box": "box", "basket": "box", "jar": "vessel", "mug": "vessel",
     "bowl": "vessel", "lamp": "lamp", "clock": "ornament", "bookend": "bookend",
+    "row of books": "book_row", "decorative plate": "wall_decor", "framed art": "frame",
+    "cake stand": "stand", "camera": "ornament", "sphere": "ornament", "driftwood": "ornament",
 }
 GENRE_KEYWORDS = [
     "fiction", "fantasy", "science fiction", "mystery", "thriller", "romance",
@@ -83,6 +86,37 @@ def pick_corners(img):
         cv2.imshow(win, disp)
         k = cv2.waitKey(20) & 0xFF
         if k in (13, 32) and len(pts) == 4:
+            break
+        if k == ord("r"):
+            pts.clear()
+        if k == 27:
+            sys.exit("Cancelled.")
+    cv2.destroyWindow(win)
+    return np.array(pts, dtype=np.float32)
+
+
+def pick_two_points(img, ref_mm):
+    """Click both ends of something whose real length you know (Enter=ok, r=reset)."""
+    s = _fit_scale(img)
+    disp0 = cv2.resize(img, None, fx=s, fy=s)
+    pts = []
+
+    def on_mouse(event, x, y, *_):
+        if event == cv2.EVENT_LBUTTONDOWN and len(pts) < 2:
+            pts.append((x / s, y / s))
+
+    win = f"Click both ends of the {ref_mm:g} mm reference (Enter=ok, r=reset)"
+    cv2.namedWindow(win)
+    cv2.setMouseCallback(win, on_mouse)
+    while True:
+        disp = disp0.copy()
+        for x, y in pts:
+            cv2.circle(disp, (int(x * s), int(y * s)), 5, (0, 0, 255), -1)
+        if len(pts) == 2:
+            cv2.line(disp, *[(int(x * s), int(y * s)) for x, y in pts], (0, 0, 255), 2)
+        cv2.imshow(win, disp)
+        k = cv2.waitKey(20) & 0xFF
+        if k in (13, 32) and len(pts) == 2:
             break
         if k == ord("r"):
             pts.clear()
@@ -233,9 +267,19 @@ def lab_to_hex(L, a, b):
     return "#{:02x}{:02x}{:02x}".format(int(bgr[2]), int(bgr[1]), int(bgr[0]))
 
 
-def measure(mask, ppm):
+def measure(mask, ppm, box=None, snap_mm=10):
+    """Size from the mask's extent. If a mask edge stops more than snap_mm inside the
+    detection box (white-on-white, or the item is partly hidden behind another), the
+    box edge is used for that side instead."""
     ys, xs = np.nonzero(mask)
     x1, x2, y1, y2 = xs.min(), xs.max(), ys.min(), ys.max()
+    if box is not None:
+        bx1, by1, bx2, by2 = [int(round(v)) for v in box]
+        lim = snap_mm * ppm
+        x1 = bx1 if x1 - bx1 > lim else x1
+        y1 = by1 if y1 - by1 > lim else y1
+        x2 = bx2 - 1 if bx2 - 1 - x2 > lim else x2
+        y2 = by2 - 1 if by2 - 1 - y2 > lim else y2
     w_px, h_px = x2 - x1 + 1, y2 - y1 + 1
     return {
         "bbox_px": [int(x1), int(y1), int(x2), int(y2)],
@@ -249,26 +293,70 @@ def measure(mask, ppm):
 
 
 # ----------------------------------------------------------------------------- 6. shelves
-def assign_shelves(items, tol_mm):
-    """Items rest on boards, so their bottoms cluster. Gap > tol_mm starts a new shelf."""
+def assign_shelves(items, tol_mm, ppm, boards_px=None, dividers_px=None):
+    """Work out which shelf (and bay) every item belongs to.
+
+    1. Stacked items: if an item's bottom edge sits inside the upper part of another item
+       that it overlaps horizontally (a vase on a pile of books), it is `stacked_on` that item
+       and inherits its shelf.
+    2. Boards: the bottoms of everything else cluster where they rest on a board. A cluster
+       with 2+ items is a board (its median bottom = board height). Or pass boards_px.
+    3. Floating items (hung on the back wall, propped behind something) belong to the first
+       board at or below them.
+    Returns board heights in mm, top to bottom (shelf 0 = top)."""
     if not items:
         return []
-    order = sorted(range(len(items)), key=lambda i: items[i]["bottom_mm"])
-    shelves, cur = [], [order[0]]
-    for i in order[1:]:
-        if items[i]["bottom_mm"] - items[cur[-1]]["bottom_mm"] > tol_mm:
-            shelves.append(cur)
-            cur = [i]
-        else:
-            cur.append(i)
-    shelves.append(cur)
-    boards = []
-    for s_idx, members in enumerate(shelves):
-        board = float(np.max([items[i]["bottom_mm"] for i in members]))
-        boards.append(round(board, 1))
-        for i in members:
-            items[i]["shelf"] = s_idx  # 0 = top shelf
-    return boards
+    tol = tol_mm * ppm
+    bx = [it["bbox_px"] for it in items]
+    support = [None] * len(items)
+    for i, (x1, y1, x2, y2) in enumerate(bx):
+        best = None
+        for j, (u1, v1, u2, v2) in enumerate(bx):
+            if i == j or not (y1 < v1):  # i must start above j
+                continue
+            overlap = min(x2, u2) - max(x1, u1)
+            if overlap < 0.6 * (x2 - x1):  # most of i's width must be supported by j
+                continue
+            if v1 - 8 * ppm <= y2 <= v2 - tol:  # i's base touches j's top (within 8 mm), above j's base
+                if best is None or v1 < bx[best][1]:
+                    best = j
+        support[i] = best
+
+    free = [i for i in range(len(items)) if support[i] is None]
+    if boards_px:
+        boards = sorted(float(b) for b in boards_px)
+    else:
+        order = sorted(free, key=lambda i: bx[i][3])
+        clusters, cur = [], [order[0]]
+        for i in order[1:]:
+            if bx[i][3] - bx[cur[-1]][3] > tol:
+                clusters.append(cur)
+                cur = [i]
+            else:
+                cur.append(i)
+        clusters.append(cur)
+        real = [c for c in clusters if len(c) >= 2] or clusters
+        boards = sorted(float(np.median([bx[i][3] for i in c])) for c in real)
+
+    for i in free:
+        b = bx[i][3]
+        below = [k for k, y in enumerate(boards) if y >= b - tol]
+        items[i]["shelf"] = below[0] if below else int(np.argmin([abs(y - b) for y in boards]))
+        items[i]["stacked_on"] = None
+    for i in range(len(items)):
+        j, seen = i, set()
+        while support[j] is not None and j not in seen:
+            seen.add(j)
+            j = support[j]
+        if support[i] is not None:
+            items[i]["shelf"] = items[j]["shelf"]
+            items[i]["stacked_on"] = items[support[i]]["id"]
+
+    divs = sorted(dividers_px or [])
+    for it in items:
+        cx = (it["bbox_px"][0] + it["bbox_px"][2]) / 2
+        it["bay"] = int(sum(cx > d for d in divs))
+    return [round(b / ppm, 1) for b in boards]
 
 
 # ----------------------------------------------------------------------------- 7. OCR + genre (optional)
@@ -321,7 +409,7 @@ def save_cutout(img, mask, path):
     cv2.imwrite(path, rgba)
 
 
-def annotate(img, items, masks, boards, ppm):
+def annotate(img, items, masks, boards, ppm, dividers_mm=()):
     out = img.copy()
     over = img.copy()
     rng = np.random.default_rng(1)
@@ -332,6 +420,9 @@ def annotate(img, items, masks, boards, ppm):
     for b in boards:
         y = int(b * ppm)
         cv2.line(out, (0, y), (out.shape[1], y), (0, 0, 255), 2)
+    for d in dividers_mm:
+        x = int(d * ppm)
+        cv2.line(out, (x, 0), (x, out.shape[0]), (255, 0, 255), 2)
     fs = max(0.4, out.shape[1] / 2400)
     for it, m in zip(items, masks):
         cnts, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -366,7 +457,9 @@ def write_report(out_dir, meta):
             f'<text x="{it["x_mm"] + it["width_mm"] / 2}" y="{it["bottom_mm"] - 8}" fill="{txt_col}" '
             f'font-size="{max(9, min(16, it["width_mm"] * 0.45)):.0f}" text-anchor="middle">{it["id"]}</text></g>')
     board_lines = "".join(
-        f'<rect x="0" y="{b}" width="{W}" height="6" fill="#8a6a4a"/>' for b in boards[:-1])
+        f'<rect x="0" y="{b}" width="{W}" height="6" fill="#8a6a4a"/>' for b in boards if b < H - 3)
+    board_lines += "".join(
+        f'<rect x="{d - 4}" y="0" width="8" height="{H}" fill="#8a6a4a" opacity=".7"/>' for d in meta.get("dividers_mm", []))
     svg = (f'<svg viewBox="-10 -10 {W + 20} {H + 20}" class="map">'
            f'<rect x="-6" y="-6" width="{W + 12}" height="{H + 12}" fill="#6b4f36" rx="4"/>'
            f'<rect x="0" y="0" width="{W}" height="{H}" fill="#f4efe8"/>{board_lines}{"".join(rects)}</svg>')
@@ -390,7 +483,7 @@ def write_report(out_dir, meta):
 
     # --- item cards
     cards = []
-    for it in sorted(items, key=lambda r: (r["shelf"], r["x_mm"])):
+    for it in sorted(items, key=lambda r: (r["shelf"], r.get("bay", 0), r["x_mm"])):
         sw = "".join(f'<span class="sw" style="background:{p["hex"]};flex:{p["share"]}" title="{p["hex"]} {p["share"]*100:.0f}%"></span>'
                      for p in it["palette"])
         extra = ""
@@ -404,13 +497,13 @@ def write_report(out_dir, meta):
         <div class="meta">
           <div class="row"><b>#{it['id']}</b><span class="tag">{esc(it['category'])}</span></div>
           <div class="dims">{it['width_mm']:.0f} × {it['height_mm']:.0f} mm</div>
-          <div class="sub">shelf {it['shelf'] + 1} · {it['orientation']} · {it['hex']}</div>
+          <div class="sub">shelf {it['shelf'] + 1}{f" · bay {it['bay'] + 1}" if meta.get("dividers_mm") else ""}{f" · on #{it['stacked_on']}" if it.get("stacked_on") is not None else ""} · {it['orientation']} · {it['hex']}</div>
           <div class="pal">{sw}</div>{extra}
         </div>
       </div>""")
 
     n_books = sum(1 for i in items if i["category"] in ("book", "book_stack"))
-    used = sum(i["width_mm"] for i in items)
+    used = sum(i["width_mm"] for i in items if i.get("stacked_on") is None)  # stacked items share a footprint
     shelf_len = W * max(1, len(boards))
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Shelf scan</title>
@@ -473,8 +566,13 @@ def write_report(out_dir, meta):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("image")
-    ap.add_argument("--width-mm", type=float, required=True, help="inner width of the shelf unit")
-    ap.add_argument("--height-mm", type=float, required=True, help="inner height of the shelf unit")
+    ap.add_argument("--width-mm", type=float, help="inner width of the shelf unit (corner mode)")
+    ap.add_argument("--height-mm", type=float, help="inner height of the shelf unit (corner mode)")
+    ap.add_argument("--ref-mm", type=float, help="NO TAPE MEASURE? real length of something in the photo "
+                    "(e.g. 152 = long side of a 6x4in print, 297 = A4 long side). Photo must be square-on.")
+    ap.add_argument("--ref-points", help='"x1,y1;x2,y2" photo pixels of the two ends of the reference (skip clicking)')
+    ap.add_argument("--boards-px", help="comma-separated y pixels of shelf surfaces (override auto)")
+    ap.add_argument("--dividers-px", help="comma-separated x pixels of vertical dividers between bays")
     ap.add_argument("--corners", help='"x,y;x,y;x,y;x,y" in photo pixels (skip clicking)')
     ap.add_argument("--px-per-mm", type=float, default=2.0)
     ap.add_argument("--mode", choices=["auto", "manual", "boxes"], default="auto")
@@ -495,16 +593,31 @@ def main():
         sys.exit(f"Can't read {a.image}")
     os.makedirs(os.path.join(a.out, "cutouts"), exist_ok=True)
 
-    # 1. rectify
-    if a.corners:
+    # 1. scale: either rectify from 4 corners + unit size, or a known-length reference
+    if a.ref_mm:
+        if a.ref_points:
+            rp = np.array([[float(v) for v in p.split(",")] for p in a.ref_points.split(";")], np.float32)
+        else:
+            rp = pick_two_points(img, a.ref_mm)
+            print('Reference (reuse with --ref-points): "' + ";".join(f"{x:.0f},{y:.0f}" for x, y in rp) + '"')
+        ppm = float(np.linalg.norm(rp[1] - rp[0]) / a.ref_mm)
+        rect = img
+        a.width_mm, a.height_mm = round(img.shape[1] / ppm, 1), round(img.shape[0] / ppm, 1)
+        print(f"Scale from reference: {ppm:.3f} px/mm  (photo spans {a.width_mm:.0f} x {a.height_mm:.0f} mm)")
+    elif not (a.width_mm and a.height_mm):
+        sys.exit("Give either --width-mm and --height-mm (tape-measured unit), or --ref-mm (known object).")
+    if a.ref_mm:
+        pass
+    elif a.corners:
         corners = np.array([[float(v) for v in p.split(",")] for p in a.corners.split(";")], np.float32)
     else:
         corners = pick_corners(img)
         print('Corners (reuse with --corners): "' + ";".join(f"{x:.0f},{y:.0f}" for x, y in corners) + '"')
-    ppm = a.px_per_mm
-    rect = rectify(img, corners, a.width_mm, a.height_mm, ppm)
+    if not a.ref_mm:
+        ppm = a.px_per_mm
+        rect = rectify(img, corners, a.width_mm, a.height_mm, ppm)
+        print(f"Rectified to {rect.shape[1]}x{rect.shape[0]} px ({ppm} px/mm)")
     cv2.imwrite(os.path.join(a.out, "rectified.png"), rect)
-    print(f"Rectified to {rect.shape[1]}x{rect.shape[0]} px ({ppm} px/mm)")
 
     # 2. detect
     classes = [c.strip() for c in a.classes.split(",")] if a.classes else DEFAULT_CLASSES
@@ -540,9 +653,12 @@ def main():
             continue
         it = {"id": len(items), "label": d["label"],
               "category": CATEGORY_MAP.get(d["label"], d["label"]), "conf": round(d.get("conf", 1.0), 3)}
-        it.update(measure(m, ppm))
-        it["orientation"] = "upright" if it["height_mm"] >= 1.2 * it["width_mm"] else (
-            "flat" if it["width_mm"] >= 1.2 * it["height_mm"] else "square")
+        it.update(measure(m, ppm, d["box"]))
+        tall, wide = it["height_mm"] >= 1.2 * it["width_mm"], it["width_mm"] >= 1.2 * it["height_mm"]
+        if it["category"] in ("book", "book_stack", "book_row"):
+            it["orientation"] = "upright" if tall else ("flat" if wide else "square")
+        else:
+            it["orientation"] = "tall" if tall else ("wide" if wide else "square")
         col = colour_profile(rect, m)
         it.update({k: col[k] for k in ("hex", "lightness", "chroma", "hue_deg")})
         it["palette"] = col["palette"]
@@ -554,29 +670,33 @@ def main():
         items.append(it)
         keep_masks.append(m)
 
-    boards = assign_shelves(items, a.shelf_tol_mm)
+    to_list = lambda v: [float(x) for x in v.split(",")] if v else None
+    boards = assign_shelves(items, a.shelf_tol_mm, ppm, to_list(a.boards_px), to_list(a.dividers_px))
+    dividers_mm = [round(d / ppm, 1) for d in (to_list(a.dividers_px) or [])]
     np.savez_compressed(os.path.join(a.out, "masks.npz"), *keep_masks)
 
     # outputs
     meta = {"image": a.image, "width_mm": a.width_mm, "height_mm": a.height_mm,
-            "px_per_mm": ppm, "shelf_boards_mm": boards, "items": items}
+            "px_per_mm": round(ppm, 4), "scale_from": f"reference {a.ref_mm} mm" if a.ref_mm else "corners + unit size",
+            "shelf_boards_mm": boards, "dividers_mm": dividers_mm, "items": items}
     json.dump(meta, open(os.path.join(a.out, "items.json"), "w"), indent=1)
-    cols = ["id", "shelf", "category", "label", "width_mm", "height_mm", "area_mm2", "orientation",
+    cols = ["id", "shelf", "bay", "stacked_on", "category", "label", "width_mm", "height_mm", "area_mm2", "orientation",
             "hex", "lightness", "chroma", "hue_deg", "visual_weight", "x_mm", "bottom_mm", "conf",
             "spine_text", "title_guess", "genre"]
     with open(os.path.join(a.out, "items.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
-        for it in sorted(items, key=lambda r: (r["shelf"], r["x_mm"])):
+        for it in sorted(items, key=lambda r: (r["shelf"], r["bay"], r["x_mm"])):
             w.writerow(it)
-    cv2.imwrite(os.path.join(a.out, "annotated.png"), annotate(rect, items, keep_masks, boards, ppm))
+    cv2.imwrite(os.path.join(a.out, "annotated.png"), annotate(rect, items, keep_masks, boards, ppm, dividers_mm))
     report = write_report(a.out, meta)
 
     print(f"\n{len(items)} items on {len(boards)} shelves -> {a.out}/")
-    print(f"{'id':>3} {'shelf':>5} {'category':<11} {'W mm':>6} {'H mm':>6}  {'colour':<8} {'orient':<8}")
-    for it in sorted(items, key=lambda r: (r["shelf"], r["x_mm"])):
-        print(f"{it['id']:>3} {it['shelf']:>5} {it['category']:<11} {it['width_mm']:>6.0f} {it['height_mm']:>6.0f}  "
-              f"{it['hex']:<8} {it['orientation']:<8}")
+    print(f"{'id':>3} {'shelf':>5} {'bay':>3} {'category':<11} {'W mm':>6} {'H mm':>6}  {'colour':<8} {'orient':<8} on")
+    for it in sorted(items, key=lambda r: (r["shelf"], r["bay"], r["x_mm"])):
+        on = "" if it["stacked_on"] is None else f"#{it['stacked_on']}"
+        print(f"{it['id']:>3} {it['shelf']:>5} {it['bay']:>3} {it['category']:<11} {it['width_mm']:>6.0f} "
+              f"{it['height_mm']:>6.0f}  {it['hex']:<8} {it['orientation']:<8} {on}")
     print(f"\nVisual report: {os.path.abspath(report)}")
     if not a.no_open:
         webbrowser.open("file://" + os.path.abspath(report))

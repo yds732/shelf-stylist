@@ -50,6 +50,15 @@ python shelfscan.py shelf.jpg --width-mm 800 --height-mm 1000 --mode manual
 **Corner window:** click the 4 corners in any order, press Enter to confirm, or r to reset.
 **Manual mode:** drag a box, press Enter, repeat for each item, then press Esc and type a label for each box in the terminal.
 
+### No tape measure? Use something of known size
+If the photo is taken roughly square-on, you can skip the unit measurements and corner clicks. Give the real length of any object in the shot (a standard 6×4" print = 152 mm, A4 = 297 mm, a credit card = 85.6 mm) and click its two ends:
+```bash
+python shelfscan.py shelf.jpg --ref-mm 152 --dividers-px 668
+```
+`--dividers-px` gives the x-pixel position of any vertical divider between bays. Items then get a `bay` number as well as a `shelf`. The script prints a reusable `--ref-points "..."` string after you click.
+
+**Stacked and hung items.** A vase on a pile of books is recorded as `stacked_on` that pile and inherits its shelf. Items hung on the back wall are assigned to the shelf below them. If the automatic shelf finding gets confused, pass the shelf surfaces yourself with `--boards-px "575,953,1415,1870"`.
+
 ### Fixing what the detector got wrong
 Every run writes `shelf_out/detections.json`. You can edit it to delete false hits, fix labels or nudge boxes, then re-run on exactly those boxes:
 ```bash
@@ -73,7 +82,7 @@ python shelfscan.py shelf.jpg --width-mm 800 --height-mm 1000 --mode boxes --box
 | file | contents |
 |---|---|
 | `report.html` | **visual report. Opens in your browser automatically after each run** (photo, to-scale shelf map, colour spectrum, item cards). Use `--no-open` to stop it popping up |
-| `items.csv` | one row per item: shelf, category, W×H mm, area, orientation, colour hex, lightness, chroma, hue, visual weight |
+| `items.csv` | one row per item: shelf, bay, stacked_on, category, W×H mm, area, orientation, colour hex, lightness, chroma, hue, visual weight |
 | `items.json` | the same, plus the colour palette, pixel boxes, shelf-board positions and OCR results. **Part 2 reads this** |
 | `annotated.png` | the corrected photo with masks, IDs, sizes and detected shelf lines, for checking results and for the portfolio |
 | `rectified.png` | the perspective-corrected image at a fixed px/mm |
