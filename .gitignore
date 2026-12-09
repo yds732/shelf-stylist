@@ -1,0 +1,7 @@
+venv/
+__pycache__/
+*.pyc
+shelf_out/
+example_out/
+*.pt
+.DS_Store
