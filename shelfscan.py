@@ -24,11 +24,13 @@ Usage examples
 """
 import argparse
 import csv
+import html
 import json
 import math
 import os
 import re
 import sys
+import webbrowser
 
 import cv2
 import numpy as np
@@ -343,6 +345,130 @@ def annotate(img, items, masks, boards, ppm):
     return out
 
 
+
+# ----------------------------------------------------------------------------- visual report
+def write_report(out_dir, meta):
+    """Self-contained HTML report: photo, to-scale shelf map, colour spectrum, item cards."""
+    items, W, H = meta["items"], meta["width_mm"], meta["height_mm"]
+    boards = meta["shelf_boards_mm"]
+    esc = html.escape
+
+    # --- to-scale shelf map (SVG in mm units)
+    rects = []
+    for it in items:
+        y = it["bottom_mm"] - it["height_mm"]
+        tip = f"#{it['id']} {it['category']} · {it['width_mm']:.0f}×{it['height_mm']:.0f} mm · {it['hex']}"
+        txt_col = "#fff" if it["lightness"] < 55 else "#111"
+        rects.append(
+            f'<g class="it" data-id="{it["id"]}"><title>{esc(tip)}</title>'
+            f'<rect x="{it["x_mm"]}" y="{y}" width="{it["width_mm"]}" height="{it["height_mm"]}" '
+            f'rx="2" fill="{it["hex"]}" stroke="rgba(0,0,0,.35)" stroke-width="1"/>'
+            f'<text x="{it["x_mm"] + it["width_mm"] / 2}" y="{it["bottom_mm"] - 8}" fill="{txt_col}" '
+            f'font-size="{max(9, min(16, it["width_mm"] * 0.45)):.0f}" text-anchor="middle">{it["id"]}</text></g>')
+    board_lines = "".join(
+        f'<rect x="0" y="{b}" width="{W}" height="6" fill="#8a6a4a"/>' for b in boards[:-1])
+    svg = (f'<svg viewBox="-10 -10 {W + 20} {H + 20}" class="map">'
+           f'<rect x="-6" y="-6" width="{W + 12}" height="{H + 12}" fill="#6b4f36" rx="4"/>'
+           f'<rect x="0" y="0" width="{W}" height="{H}" fill="#f4efe8"/>{board_lines}{"".join(rects)}</svg>')
+
+    # --- colour spectrum: chromatic items by hue, neutrals by lightness
+    chroma_items = sorted([i for i in items if i["chroma"] >= 12], key=lambda i: i["hue_deg"])
+    neutrals = sorted([i for i in items if i["chroma"] < 12], key=lambda i: -i["lightness"])
+    total_w = sum(i["width_mm"] for i in items) or 1
+    spectrum = "".join(
+        f'<div class="bar" style="flex:{i["width_mm"]};background:{i["hex"]}" '
+        f'title="#{i["id"]} {esc(i["category"])} {i["hex"]}"></div>' for i in chroma_items + neutrals)
+
+    # --- category breakdown
+    cats = {}
+    for it in items:
+        cats[it["category"]] = cats.get(it["category"], 0) + 1
+    maxc = max(cats.values()) if cats else 1
+    cat_rows = "".join(
+        f'<div class="cat"><span>{esc(c)}</span><div class="cbar" style="width:{100 * n / maxc:.0f}%"></div><b>{n}</b></div>'
+        for c, n in sorted(cats.items(), key=lambda kv: -kv[1]))
+
+    # --- item cards
+    cards = []
+    for it in sorted(items, key=lambda r: (r["shelf"], r["x_mm"])):
+        sw = "".join(f'<span class="sw" style="background:{p["hex"]};flex:{p["share"]}" title="{p["hex"]} {p["share"]*100:.0f}%"></span>'
+                     for p in it["palette"])
+        extra = ""
+        if it.get("title_guess") or it.get("genre"):
+            extra = f'<div class="ocr">{esc(it.get("title_guess") or "")}<br><i>{esc(it.get("genre") or "")}</i></div>'
+        elif it.get("spine_text"):
+            extra = f'<div class="ocr"><i>"{esc(it["spine_text"][:60])}"</i></div>'
+        cards.append(f"""
+      <div class="card" data-id="{it['id']}">
+        <div class="thumb"><img src="cutouts/item_{it['id']:02d}.png" alt="item {it['id']}"></div>
+        <div class="meta">
+          <div class="row"><b>#{it['id']}</b><span class="tag">{esc(it['category'])}</span></div>
+          <div class="dims">{it['width_mm']:.0f} × {it['height_mm']:.0f} mm</div>
+          <div class="sub">shelf {it['shelf'] + 1} · {it['orientation']} · {it['hex']}</div>
+          <div class="pal">{sw}</div>{extra}
+        </div>
+      </div>""")
+
+    n_books = sum(1 for i in items if i["category"] in ("book", "book_stack"))
+    used = sum(i["width_mm"] for i in items)
+    shelf_len = W * max(1, len(boards))
+    page = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Shelf scan</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ :root{{--bg:#faf8f5;--card:#fff;--ink:#1d1d1f;--mute:#6e6e73;--line:#e6e1da;--acc:#b5651d}}
+ *{{box-sizing:border-box}} body{{margin:0;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;background:var(--bg);color:var(--ink)}}
+ header{{padding:28px 32px 8px}} h1{{margin:0;font-size:26px;letter-spacing:-.02em}} h2{{font-size:15px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute);margin:0 0 12px}}
+ .stats{{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}} .stat{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 14px}} .stat b{{display:block;font-size:20px}} .stat span{{color:var(--mute);font-size:12px}}
+ main{{padding:16px 32px 48px;display:grid;gap:22px}} .panel{{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}}
+ .two{{display:grid;grid-template-columns:1fr 1fr;gap:22px}} @media(max-width:900px){{.two{{grid-template-columns:1fr}}}}
+ .photo img{{width:100%;border-radius:8px;display:block}} .map{{width:100%;max-height:640px;display:block}}
+ .map .it{{cursor:pointer}} .map .it:hover rect,.map .it.hl rect{{stroke:var(--acc);stroke-width:4}} .map text{{font-family:inherit;font-weight:600;pointer-events:none}}
+ .spectrum{{display:flex;height:56px;border-radius:8px;overflow:hidden;border:1px solid var(--line)}} .bar{{min-width:3px}}
+ .note{{color:var(--mute);font-size:13px;margin-top:8px}}
+ .cat{{display:grid;grid-template-columns:110px 1fr 28px;align-items:center;gap:10px;margin:6px 0}} .cbar{{height:12px;background:var(--acc);border-radius:6px;opacity:.75}} .cat b{{text-align:right}}
+ .cards{{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px}}
+ .card{{display:flex;gap:12px;border:1px solid var(--line);border-radius:12px;padding:10px;background:#fff;transition:.15s}} .card.hl,.card:hover{{border-color:var(--acc);box-shadow:0 2px 12px rgba(181,101,29,.15)}}
+ .thumb{{width:76px;height:96px;flex:none;border-radius:8px;display:flex;align-items:center;justify-content:center;
+   background:repeating-conic-gradient(#eee 0 25%,#fff 0 50%) 0 0/14px 14px}} .thumb img{{max-width:100%;max-height:100%}}
+ .meta{{min-width:0;flex:1}} .row{{display:flex;gap:8px;align-items:center}} .tag{{background:#f3ebe2;color:#7a4a1c;border-radius:99px;padding:1px 9px;font-size:12px}}
+ .dims{{font-size:18px;font-weight:600;margin-top:2px}} .sub{{color:var(--mute);font-size:12px}} .pal{{display:flex;height:12px;border-radius:4px;overflow:hidden;margin-top:6px}} .ocr{{font-size:12px;margin-top:6px}}
+</style></head><body>
+<header><h1>Shelf scan</h1>
+ <div class="stats">
+  <div class="stat"><b>{len(items)}</b><span>items</span></div>
+  <div class="stat"><b>{len(boards)}</b><span>shelves</span></div>
+  <div class="stat"><b>{n_books}</b><span>books / stacks</span></div>
+  <div class="stat"><b>{W:.0f} × {H:.0f}</b><span>unit, mm</span></div>
+  <div class="stat"><b>{100 * used / shelf_len:.0f}%</b><span>shelf length used</span></div>
+ </div></header>
+<main>
+ <div class="two">
+  <section class="panel photo"><h2>Detected</h2><img src="annotated.png" alt="annotated shelf"></section>
+  <section class="panel"><h2>Shelf map · to scale</h2>{svg}<div class="note">Hover an item to highlight its card.</div></section>
+ </div>
+ <div class="two">
+  <section class="panel"><h2>Colour spectrum</h2><div class="spectrum">{spectrum}</div>
+   <div class="note">Every item sorted by hue (neutrals at the end), width ∝ real width. A preview of a rainbow arrangement.</div></section>
+  <section class="panel"><h2>Categories</h2>{cat_rows}</section>
+ </div>
+ <section class="panel"><h2>Items</h2><div class="cards">{"".join(cards)}</div></section>
+</main>
+<script>
+ const hl=(id,on)=>document.querySelectorAll('[data-id="'+id+'"]').forEach(e=>e.classList.toggle('hl',on));
+ document.querySelectorAll('[data-id]').forEach(e=>{{
+   e.addEventListener('mouseenter',()=>hl(e.dataset.id,true));
+   e.addEventListener('mouseleave',()=>hl(e.dataset.id,false));
+   if(e.classList.contains('it')) e.addEventListener('click',()=>document.querySelector('.card[data-id="'+e.dataset.id+'"]').scrollIntoView({{behavior:'smooth',block:'center'}}));
+ }});
+</script>
+</body></html>"""
+    path = os.path.join(out_dir, "report.html")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(page)
+    return path
+
+
 # ----------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -361,6 +487,7 @@ def main():
     ap.add_argument("--shelf-tol-mm", type=float, default=30)
     ap.add_argument("--ocr", action="store_true", help="read book spines + look up genre")
     ap.add_argument("--out", default="shelf_out")
+    ap.add_argument("--no-open", action="store_true", help="don't open the report in a browser")
     a = ap.parse_args()
 
     img = cv2.imread(a.image)
@@ -443,12 +570,16 @@ def main():
         for it in sorted(items, key=lambda r: (r["shelf"], r["x_mm"])):
             w.writerow(it)
     cv2.imwrite(os.path.join(a.out, "annotated.png"), annotate(rect, items, keep_masks, boards, ppm))
+    report = write_report(a.out, meta)
 
     print(f"\n{len(items)} items on {len(boards)} shelves -> {a.out}/")
     print(f"{'id':>3} {'shelf':>5} {'category':<11} {'W mm':>6} {'H mm':>6}  {'colour':<8} {'orient':<8}")
     for it in sorted(items, key=lambda r: (r["shelf"], r["x_mm"])):
         print(f"{it['id']:>3} {it['shelf']:>5} {it['category']:<11} {it['width_mm']:>6.0f} {it['height_mm']:>6.0f}  "
               f"{it['hex']:<8} {it['orientation']:<8}")
+    print(f"\nVisual report: {os.path.abspath(report)}")
+    if not a.no_open:
+        webbrowser.open("file://" + os.path.abspath(report))
 
 
 if __name__ == "__main__":

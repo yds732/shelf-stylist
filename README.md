@@ -8,7 +8,7 @@ A computer-vision and optimisation tool that **measures everything on a bookshel
 | 2. Stylist | 🚧 next | Scores arrangements on colour flow, visual balance, rhythm and negative space, then searches for the best one |
 | 3. Render | 🚧 next | Before/after image of the new arrangement plus a list of moves |
 
-![Annotated output](example/annotated_result.jpg)
+![Visual report](example/report_preview.jpg)
 
 *Example output on a synthetic angled photo with known sizes: **mean error 1.4 mm, max 4 mm, every item assigned to the correct shelf.***
 
@@ -72,6 +72,7 @@ python shelfscan.py shelf.jpg --width-mm 800 --height-mm 1000 --mode boxes --box
 
 | file | contents |
 |---|---|
+| `report.html` | **visual report. Opens in your browser automatically after each run** (photo, to-scale shelf map, colour spectrum, item cards). Use `--no-open` to stop it popping up |
 | `items.csv` | one row per item: shelf, category, W×H mm, area, orientation, colour hex, lightness, chroma, hue, visual weight |
 | `items.json` | the same, plus the colour palette, pixel boxes, shelf-board positions and OCR results. **Part 2 reads this** |
 | `annotated.png` | the corrected photo with masks, IDs, sizes and detected shelf lines, for checking results and for the portfolio |
