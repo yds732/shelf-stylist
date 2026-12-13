@@ -1,4 +1,5 @@
-import cv2, numpy as np, json
+import cv2, numpy as np, json, os
+HERE = os.path.dirname(os.path.abspath(__file__))
 rng=np.random.default_rng(3)
 ppm=2.0; W,H=800,1000  # mm, inner opening
 img=np.full((int(H*ppm),int(W*ppm),3),(205,215,225),np.uint8)  # back wall
@@ -39,12 +40,12 @@ warped=cv2.warpPerspective(img,M,(2200,2600),flags=cv2.INTER_CUBIC)
 mask=cv2.warpPerspective(np.full(img.shape[:2],255,np.uint8),M,(2200,2600))
 room[mask>0]=warped[mask>0]
 room=cv2.GaussianBlur(room,(3,3),0)
-cv2.imwrite("/home/claude/test/synthetic_shelf.jpg",room,[cv2.IMWRITE_JPEG_QUALITY,92])
+cv2.imwrite(os.path.join(HERE, "synthetic_shelf_full.jpg"),room,[cv2.IMWRITE_JPEG_QUALITY,92])
 # boxes as a user would draw them on the rectified image: loose by a few mm
 boxes=[]
 for it in items:
     x1,y1,x2,y2=it["box_mm"]; j=lambda:rng.uniform(2,6)
     boxes.append({"label":it["label"],"box":[(x1-j())*ppm,(y1-j())*ppm,(x2+j())*ppm,(y2+j()*0.3)*ppm]})
-json.dump(boxes,open("/home/claude/test/boxes.json","w"))
-json.dump(items,open("/home/claude/test/truth.json","w"))
+json.dump(boxes,open(os.path.join(HERE, "boxes.json"),"w"))
+json.dump(items,open(os.path.join(HERE, "truth.json"),"w"))
 print(";".join(f"{x:.0f},{y:.0f}" for x,y in dst))
